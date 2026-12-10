@@ -198,7 +198,7 @@ export default function Dashboard() {
 					<span style={ { fontWeight: 700, fontSize: '16px', color: '#1d2327', display: 'block', marginBottom: '16px' } }>
 						{ __( 'Plugin Summary', 'woocommerce-call-for-price' ) }
 					</span>
-					<div style={ { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' } }>
+					<div className="cfp-pro-stat-grid" style={ { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' } }>
 						<StatItem
 							Icon={ IconPower }
 							label={ __( 'Plugin Status', 'woocommerce-call-for-price' ) }

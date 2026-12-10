@@ -22,7 +22,7 @@ import HelpTip from './HelpTip';
 
 export function SettingsCard( { title, description, children } ) {
 	return (
-		<div style={ {
+		<div className="cfp-pro-settings-card" style={ {
 			background  : '#fff',
 			border      : '1px solid #e0e0e0',
 			borderRadius: '8px',
@@ -47,7 +47,7 @@ export function SettingsRow( { label, description, tooltip, htmlFor, children, n
 	const showTooltip = tooltip && !description;
 
 	return (
-		<div style={ {
+		<div className="cfp-pro-settings-row" style={ {
 			display            : 'grid',
 			gridTemplateColumns: '280px 1fr',
 			gap                : '24px',
@@ -79,7 +79,7 @@ export function SettingsRow( { label, description, tooltip, htmlFor, children, n
 			</div>
 			<div style={ { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }>
                 { showTooltip && <HelpTip text={ tooltip } /> }
-                <div style={ { flex: 1, minWidth: '200px', maxWidth: '340px' } }>
+                <div className="cfp-pro-settings-row__field" style={ { flex: 1, minWidth: '200px', maxWidth: '340px' } }>
                     { children }
                 </div>
                 { notice }
