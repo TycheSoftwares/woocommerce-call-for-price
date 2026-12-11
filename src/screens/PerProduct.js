@@ -72,7 +72,7 @@ export default function PerProduct() {
 				<Text style={ { fontSize: '13px', color: '#646970', display: 'block', marginBottom: '12px' } }>
 					{ __( 'These fields are available in the metabox on each product edit page:', 'woocommerce-call-for-price' ) }
 				</Text>
-				<table className="wp-list-table widefat striped" style={ { fontSize: '13px' } }>
+				<table className="wp-list-table widefat striped cfp-pro-fields-table" style={ { fontSize: '13px' } }>
 					<thead>
 						<tr>
 							<th style={ { fontWeight: 600 } }>{ __( 'Field', 'woocommerce-call-for-price' ) }</th>

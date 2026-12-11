@@ -44,7 +44,7 @@ const DEFAULT_VALUES = {
 
 function SettingRow( { label, helpTip, description, children, noBorder = false } ) {
 	return (
-		<div style={ {
+		<div className="cfp-pro-mb-row" style={ {
 			display            : 'grid',
 			gridTemplateColumns: '220px 1fr',
 			gap                : '24px',
@@ -64,7 +64,7 @@ function SettingRow( { label, helpTip, description, children, noBorder = false }
 			</div>
 			<div style={ { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }>
 				{ helpTip && <HelpTip message={ helpTip } /> }
-				<div style={ { flex: 1, minWidth: '200px', maxWidth: '400px' } }>
+				<div className="cfp-pro-mb-row__field" style={ { flex: 1, minWidth: '200px', maxWidth: '400px' } }>
 					{ children }
 				</div>
 			</div>
