@@ -46,15 +46,40 @@ class Api_Product extends Api_Base {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_product_settings' ),
-					'permission_callback' => array( $this, 'check_permission' ),
+					'permission_callback' => array( $this, 'check_product_permission' ),
 				),
 				array(
 					'methods'             => WP_REST_Server::EDITABLE,
 					'callback'            => array( $this, 'update_product_settings' ),
-					'permission_callback' => array( $this, 'check_permission' ),
+					'permission_callback' => array( $this, 'check_product_permission' ),
 				),
 			)
 		);
+	}
+
+	/**
+	 * Permission callback for a single product: requires manage_woocommerce
+	 * and the right to edit that specific product.
+	 *
+	 * @param WP_REST_Request $request Incoming request.
+	 * @return bool|\WP_Error
+	 */
+	public function check_product_permission( WP_REST_Request $request ) {
+		$allowed = $this->check_permission();
+		if ( true !== $allowed ) {
+			return $allowed;
+		}
+
+		$product_id = absint( $request->get_param( 'id' ) );
+		if ( $this->product_exists( $product_id ) && ! current_user_can( 'edit_post', $product_id ) ) {
+			return new \WP_Error(
+				'cfp_forbidden',
+				__( 'You do not have permission to edit this product.', 'woocommerce-call-for-price' ),
+				array( 'status' => 403 )
+			);
+		}
+
+		return true;
 	}
 
 	/**
