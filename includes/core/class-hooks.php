@@ -135,6 +135,13 @@ class Hooks {
 			if ( Compatibility::get_setting( 'general', array( 'force', 'out_of_stock' ), false ) ) {
 				add_filter( 'woocommerce_get_price_html', array( $this, 'alg_wc_cfp_handle_cfp_text' ), 10, 2 );
 			}
+
+			// Keep hidden prices out of machine-readable data (Store API, JSON-LD, variation JSON).
+			if ( $this->is_any_price_hiding_mode_enabled() ) {
+				add_filter( 'woocommerce_structured_data_product', array( $this, 'remove_hidden_price_from_structured_data' ), PHP_INT_MAX, 2 );
+				add_filter( 'woocommerce_available_variation', array( $this, 'remove_hidden_price_from_variation_data' ), PHP_INT_MAX, 3 );
+				add_filter( 'rest_request_after_callbacks', array( $this, 'remove_hidden_price_from_store_api' ), PHP_INT_MAX, 3 );
+			}
 		}
 
 		// Variation per-product overrides.
@@ -143,6 +150,8 @@ class Hooks {
 			add_action( 'woocommerce_save_product_variation', array( $this, 'variable_save_fields' ), 10, 2 );
 			add_filter( 'woocommerce_available_variation', array( $this, 'alg_call_for_price_save_content_on_frontent' ), 10, 1 );
 			add_action( 'woocommerce_variable_add_to_cart', array( $this, 'alg_call_for_price_display_frontent' ), 10 );
+			// Enforce the per-variation Call for Price on the server, not only in JavaScript.
+			add_filter( 'woocommerce_variation_is_purchasable', array( $this, 'make_cfp_variation_unpurchasable' ), PHP_INT_MAX, 2 );
 		}
 
 		// Clear product count cache on product changes.
@@ -491,7 +500,201 @@ class Hooks {
 	public function alg_call_for_price_save_content_on_frontent( $variation ) {
 		$variation['cfp_text_content']     = get_post_meta( $variation['variation_id'], 'variation_text', true );
 		$variation['cfp_enable_variation'] = get_post_meta( $variation['variation_id'], 'variation_check' );
+
+		// Do not send the real price of a Call for Price variation to the browser.
+		if ( $this->is_cfp_enabled_for_variation( $variation['variation_id'] ) ) {
+			$text = '' !== $variation['cfp_text_content'] ? $variation['cfp_text_content'] : __( 'Call for Price', 'woocommerce-call-for-price' );
+
+			$variation['price_html']            = '<span class="cfp-text">' . esc_html( $text ) . '</span>';
+			$variation['display_price']         = '';
+			$variation['display_regular_price'] = '';
+		}
 		return $variation;
+	}
+
+	/**
+	 * Whether Call for Price is enabled on an individual variation.
+	 *
+	 * @param int $variation_id Variation ID.
+	 * @return bool
+	 */
+	public function is_cfp_enabled_for_variation( $variation_id ) {
+		return 'yes' === get_post_meta( $variation_id, 'variation_check', true );
+	}
+
+	/**
+	 * Prevent variations with Call for Price enabled from being added to the cart.
+	 *
+	 * @param bool   $is_purchasable Current purchasable status.
+	 * @param object $variation      Variation product object.
+	 * @return bool
+	 */
+	public function make_cfp_variation_unpurchasable( $is_purchasable, $variation ) {
+		if ( $variation instanceof \WC_Product && $this->is_cfp_enabled_for_variation( $variation->get_id() ) ) {
+			return false;
+		}
+		return $is_purchasable;
+	}
+
+	/**
+	 * Whether any setting that hides product prices is enabled.
+	 *
+	 * @return bool
+	 */
+	public function is_any_price_hiding_mode_enabled() {
+		return Compatibility::get_setting( 'general', array( 'force', 'all_products' ), false )
+			|| Compatibility::get_setting( 'general', array( 'force', 'out_of_stock' ), false )
+			|| Compatibility::get_setting( 'general', array( 'force', 'by_taxonomy', 'enabled' ), false )
+			|| Compatibility::get_setting( 'general', array( 'force', 'by_price', 'enabled' ), false )
+			|| Compatibility::get_setting( 'general', array( 'force', 'for_all_products_text' ), false );
+	}
+
+	/**
+	 * Whether the "Show on Products With a Price Set" label replaces this product's price.
+	 *
+	 * Mirrors the checks in alg_wc_cfp_handle_cfp_text() (without the per-view check,
+	 * which depends on the page being rendered).
+	 *
+	 * @param object $_product Product object.
+	 * @return bool
+	 */
+	public function is_price_set_label_applied( $_product ) {
+		if ( ! Compatibility::get_setting( 'general', array( 'force', 'for_all_products_text' ), false ) ) {
+			return false;
+		}
+
+		$price = $_product->get_price();
+		if ( '' === $price || 0.0 === (float) $price ) {
+			return false;
+		}
+
+		if ( $_product->is_type( 'variation' ) ) {
+			$product_id   = $_product->get_parent_id();
+			$product_type = 'variable';
+		} else {
+			$product_id   = $_product->get_id();
+			$product_type = $_product->get_type();
+		}
+
+		if ( $this->is_enabled_per_product( $product_id ) ) {
+			return true;
+		}
+
+		return true === Compatibility::get_setting( $product_type, 'enabled', true );
+	}
+
+	/**
+	 * Whether Call for Price hides the price of this product from visitors.
+	 *
+	 * @param mixed $_product Product object.
+	 * @return bool
+	 */
+	public function is_price_hidden( $_product ) {
+		if ( ! $_product instanceof \WC_Product ) {
+			return false;
+		}
+
+		// Force modes replace the price with an empty string.
+		if ( '' === $_product->get_price() ) {
+			return true;
+		}
+
+		return $this->is_price_set_label_applied( $_product );
+	}
+
+	/**
+	 * Remove the offer (price) from schema.org structured data when the price is hidden.
+	 *
+	 * @param array  $markup   Structured data.
+	 * @param object $_product Product object.
+	 * @return array
+	 */
+	public function remove_hidden_price_from_structured_data( $markup, $_product ) {
+		if ( is_array( $markup ) && isset( $markup['offers'] ) && $this->is_price_hidden( $_product ) ) {
+			unset( $markup['offers'] );
+		}
+		return $markup;
+	}
+
+	/**
+	 * Remove hidden prices from the variation data embedded in the product page.
+	 *
+	 * @param array  $data      Variation data.
+	 * @param object $product   Parent product object.
+	 * @param object $variation Variation object.
+	 * @return array
+	 */
+	public function remove_hidden_price_from_variation_data( $data, $product, $variation ) {
+		if ( is_array( $data ) && $this->is_price_hidden( $variation ) ) {
+			$data['display_price']         = '';
+			$data['display_regular_price'] = '';
+		}
+		return $data;
+	}
+
+	/**
+	 * Remove hidden prices from WooCommerce Store API product responses.
+	 *
+	 * @param mixed            $response Response.
+	 * @param array            $handler  Route handler.
+	 * @param \WP_REST_Request $request  Request.
+	 * @return mixed
+	 */
+	public function remove_hidden_price_from_store_api( $response, $handler, $request ) {
+		if ( ! $response instanceof \WP_REST_Response || ! $request instanceof \WP_REST_Request ) {
+			return $response;
+		}
+		if ( ! preg_match( '#^/wc/store(?:/v\d+)?/products(?:/[^/]+)?/?$#', $request->get_route() ) ) {
+			return $response;
+		}
+
+		$data = $response->get_data();
+		if ( ! is_array( $data ) ) {
+			return $response;
+		}
+
+		if ( isset( $data['id'], $data['prices'] ) ) {
+			$data = $this->remove_hidden_price_from_store_api_item( $data );
+		} else {
+			foreach ( $data as $key => $item ) {
+				if ( is_array( $item ) && isset( $item['id'], $item['prices'] ) ) {
+					$data[ $key ] = $this->remove_hidden_price_from_store_api_item( $item );
+				}
+			}
+		}
+
+		$response->set_data( $data );
+		return $response;
+	}
+
+	/**
+	 * Blank the price fields of one Store API product item when its price is hidden.
+	 *
+	 * @param array $item Product data.
+	 * @return array
+	 */
+	private function remove_hidden_price_from_store_api_item( $item ) {
+		$product = wc_get_product( $item['id'] );
+		if ( ! $product || ! $this->is_price_hidden( $product ) ) {
+			return $item;
+		}
+
+		$is_object = is_object( $item['prices'] );
+		$prices    = (array) $item['prices'];
+		foreach ( array( 'price', 'regular_price', 'sale_price' ) as $key ) {
+			if ( array_key_exists( $key, $prices ) ) {
+				$prices[ $key ] = '';
+			}
+		}
+		if ( array_key_exists( 'price_range', $prices ) ) {
+			$prices['price_range'] = null;
+		}
+		$item['prices'] = $is_object ? (object) $prices : $prices;
+
+		if ( isset( $item['on_sale'] ) ) {
+			$item['on_sale'] = false;
+		}
+		return $item;
 	}
 
 	/**
@@ -868,14 +1071,16 @@ class Hooks {
 		if ( 'yes' === ( $meta['enabled'] ?? 'no' ) ) {
 			$show_atc = apply_filters( 'alg_wc_cfp_show_atc_button', false );
 			if ( $show_atc ) {
-				$author     = get_user_by( 'id', $_product->post->post_author );
-				$author_id  = $author->ID;
-				$user_meta  = get_userdata( $author_id );
-				$user_roles = $user_meta->roles;
-				if ( in_array( 'seller', $user_roles, true ) ) {
+				$author = get_user_by( 'id', (int) get_post_field( 'post_author', $product_id ) );
+				if ( $author && in_array( 'seller', (array) $author->roles, true ) ) {
 					return $is_purchasable;
 				}
 			}
+			return false;
+		}
+
+		// The Call for Price label replaces the price, so the product must not be purchasable either.
+		if ( $this->is_price_set_label_applied( $_product ) ) {
 			return false;
 		}
 		return $is_purchasable;

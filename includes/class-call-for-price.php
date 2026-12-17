@@ -171,8 +171,11 @@ final class Plugin {
 		// Skip when already 'running' — ActionScheduler owns the queue at that point
 		// and calling start() risks hitting the brief window where no actions appear
 		// pending (they're executing), which would reset the done/failed counters.
+		// Also skip when 'partial' — it is a final state (failed products keep working through
+		// the fallback layer); an admin can retry via the migration REST endpoint. Restarting
+		// it here would rerun the migration on every request, including visitors' requests.
 		$migration_status = get_option( Product_Meta_Migration::STATUS_OPTION, 'none' );
-		if ( 'running' !== $migration_status
+		if ( ! in_array( $migration_status, array( 'running', 'partial' ), true )
 			&& get_option( Product_Meta_Migration::VERSION_OPTION ) !== Product_Meta_Migration::MIGRATION_VERSION
 		) {
 			Product_Meta_Migration::start();
