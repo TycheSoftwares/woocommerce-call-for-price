@@ -30,6 +30,20 @@ class Hooks {
 	 *
 	 * Sets up all hooks and filters based on the current plugin settings.
 	 */
+	/**
+	 * Cached SQL subquery for products with a hidden price.
+	 *
+	 * @var string|null
+	 */
+	private $hidden_price_products_sql = null;
+
+	/**
+	 * Guard against re-entry while the hidden-price SQL is being built.
+	 *
+	 * @var bool
+	 */
+	private $building_hidden_price_sql = false;
+
 	public function __construct() {
 		// Load pluggable functions for user role checks.
 		require_once ABSPATH . WPINC . '/pluggable.php';
@@ -141,6 +155,9 @@ class Hooks {
 				add_filter( 'woocommerce_structured_data_product', array( $this, 'remove_hidden_price_from_structured_data' ), PHP_INT_MAX, 2 );
 				add_filter( 'woocommerce_available_variation', array( $this, 'remove_hidden_price_from_variation_data' ), PHP_INT_MAX, 3 );
 				add_filter( 'rest_request_after_callbacks', array( $this, 'remove_hidden_price_from_store_api' ), PHP_INT_MAX, 3 );
+				// Product queries filter and sort on the real prices in wc_product_meta_lookup: keep hidden products out of that.
+				add_filter( 'posts_clauses', array( $this, 'exclude_hidden_prices_from_product_query' ), PHP_INT_MAX, 2 );
+				add_filter( 'query', array( $this, 'exclude_hidden_prices_from_price_range_query' ), PHP_INT_MAX );
 			}
 		}
 
@@ -152,6 +169,10 @@ class Hooks {
 			add_action( 'woocommerce_variable_add_to_cart', array( $this, 'alg_call_for_price_display_frontent' ), 10 );
 			// Enforce the per-variation Call for Price on the server, not only in JavaScript.
 			add_filter( 'woocommerce_variation_is_purchasable', array( $this, 'make_cfp_variation_unpurchasable' ), PHP_INT_MAX, 2 );
+			// Keep the real price of Call for Price variations out of the Store API.
+			if ( false === has_filter( 'rest_request_after_callbacks', array( $this, 'remove_hidden_price_from_store_api' ) ) ) {
+				add_filter( 'rest_request_after_callbacks', array( $this, 'remove_hidden_price_from_store_api' ), PHP_INT_MAX, 3 );
+			}
 		}
 
 		// Clear product count cache on product changes.
@@ -550,10 +571,37 @@ class Hooks {
 	}
 
 	/**
+	 * Whether the label is switched on for a product type on at least one view.
+	 *
+	 * alg_wc_cfp_handle_cfp_text() shows the label only on enabled views. When every view
+	 * is off, the price is visible on every page, so it is not treated as hidden.
+	 *
+	 * @param string $product_type Product type (simple, variable, grouped, external...).
+	 * @return bool
+	 */
+	public function is_label_enabled_for_type( $product_type ) {
+		if ( true !== Compatibility::get_setting( $product_type, 'enabled', true ) ) {
+			return false;
+		}
+
+		$views = array( 'single', 'related', 'home', 'page', 'archive' );
+		if ( 'variable' === $product_type ) {
+			$views[] = 'variation';
+		}
+		foreach ( $views as $view ) {
+			if ( true === Compatibility::get_setting( $product_type, array( 'views', $view, 'enabled' ), true ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Whether the "Show on Products With a Price Set" label replaces this product's price.
 	 *
-	 * Mirrors the checks in alg_wc_cfp_handle_cfp_text() (without the per-view check,
-	 * which depends on the page being rendered).
+	 * Mirrors the checks in alg_wc_cfp_handle_cfp_text(). The view a request is for is
+	 * unknown (Store API, cart), so the label counts as applied when it is on for at
+	 * least one view: the price is hidden on those pages and must not leak elsewhere.
 	 *
 	 * @param object $_product Product object.
 	 * @return bool
@@ -580,7 +628,7 @@ class Hooks {
 			return true;
 		}
 
-		return true === Compatibility::get_setting( $product_type, 'enabled', true );
+		return $this->is_label_enabled_for_type( $product_type );
 	}
 
 	/**
@@ -599,7 +647,274 @@ class Hooks {
 			return true;
 		}
 
+		// Call for Price switched on for this individual variation.
+		if ( $_product->is_type( 'variation' )
+			&& Compatibility::get_setting( 'general', array( 'force', 'for_zero_price_variation' ), false )
+			&& $this->is_cfp_enabled_for_variation( $_product->get_id() ) ) {
+			return true;
+		}
+
 		return $this->is_price_set_label_applied( $_product );
+	}
+
+	/**
+	 * Whether product queries in this request should leave out hidden prices.
+	 * Admin screens keep the real prices (Quick Edit, sorting the product list).
+	 *
+	 * @return bool
+	 */
+	private function should_protect_price_queries() {
+		return ! is_admin() || wp_doing_ajax();
+	}
+
+	/**
+	 * Comma-separated list of integer IDs, or '' when empty.
+	 *
+	 * @param array $ids IDs.
+	 * @return string
+	 */
+	private function sql_id_list( $ids ) {
+		$ids = array_unique( array_filter( array_map( 'absint', (array) $ids ) ) );
+		return implode( ',', $ids );
+	}
+
+	/**
+	 * Subquery selecting the products in the given terms.
+	 *
+	 * @param string $taxonomy Taxonomy.
+	 * @param string $term_ids Comma-separated term IDs.
+	 * @return string
+	 */
+	private function sql_products_in_terms( $taxonomy, $term_ids ) {
+		global $wpdb;
+		return $wpdb->prepare(
+			"SELECT cfp_tr.object_id FROM {$wpdb->term_relationships} cfp_tr
+			INNER JOIN {$wpdb->term_taxonomy} cfp_tt ON cfp_tt.term_taxonomy_id = cfp_tr.term_taxonomy_id
+			WHERE cfp_tt.taxonomy = %s AND cfp_tt.term_id IN ( {$term_ids} )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- integers only.
+			$taxonomy
+		);
+	}
+
+	/**
+	 * IDs of products with the per-product Call for Price setting switched on.
+	 *
+	 * @return int[]
+	 */
+	private function get_per_product_enabled_ids() {
+		global $wpdb;
+
+		if ( true !== Compatibility::get_setting( 'general', 'per_product_enabled', false ) ) {
+			return array();
+		}
+
+		// Candidates by a loose match, then the exact check used everywhere else.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$candidates = $wpdb->get_col(
+			"SELECT DISTINCT pm.post_id FROM {$wpdb->postmeta} pm
+			INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'product'
+			WHERE ( pm.meta_key = '_cfp_pro_product_settings' AND pm.meta_value LIKE '%yes%' )
+			   OR ( pm.meta_key = '_alg_wc_call_for_price_enabled' AND pm.meta_value = 'yes' )"
+		);
+
+		$ids = array();
+		foreach ( $candidates as $id ) {
+			if ( $this->is_enabled_per_product( (int) $id ) ) {
+				$ids[] = (int) $id;
+			}
+		}
+		return $ids;
+	}
+
+	/**
+	 * SQL subquery that selects the IDs of products and variations whose price
+	 * Call for Price hides. Mirrors the price-hiding modes, at product level.
+	 *
+	 * @return string SQL, or '' when nothing is hidden.
+	 */
+	public function get_hidden_price_products_sql() {
+		global $wpdb;
+
+		if ( null !== $this->hidden_price_products_sql ) {
+			return $this->hidden_price_products_sql;
+		}
+
+		$conditions = array();
+
+		// Force: all products, except excluded products and categories (strict match, as in make_empty_price()).
+		if ( Compatibility::get_setting( 'general', array( 'force', 'all_products' ), false ) ) {
+			$condition     = '1=1';
+			$excl_products = $this->sql_id_list( array_filter( (array) Compatibility::get_setting( 'general', array( 'exclude', 'products' ), array() ), 'is_int' ) );
+			$excl_cats     = $this->sql_id_list( array_filter( (array) Compatibility::get_setting( 'general', array( 'exclude', 'categories' ), array() ), 'is_int' ) );
+			if ( '' !== $excl_products ) {
+				$condition .= " AND cfp_p.ID NOT IN ( {$excl_products} )";
+			}
+			if ( '' !== $excl_cats ) {
+				$condition .= ' AND cfp_p.ID NOT IN ( ' . $this->sql_products_in_terms( 'product_cat', $excl_cats ) . ' )';
+			}
+			$conditions[] = "( {$condition} )";
+		}
+
+		// Force: out-of-stock products.
+		if ( Compatibility::get_setting( 'general', array( 'force', 'out_of_stock' ), false ) ) {
+			$conditions[] = "cfp_l.stock_status = 'outofstock'";
+		}
+
+		// Force: by category / tag. Excluded categories are not subtracted: when a product is in both
+		// an excluded and a forced category, the result depends on term order, so treat it as hidden.
+		if ( Compatibility::get_setting( 'general', array( 'force', 'by_taxonomy', 'enabled' ), false ) ) {
+			$terms = array();
+			foreach ( array( 'product_cat', 'product_tag' ) as $taxonomy ) {
+				$ids = $this->sql_id_list( Compatibility::get_setting( 'general', array( 'force', 'by_taxonomy', $taxonomy ), array() ) );
+				if ( '' !== $ids ) {
+					$terms[] = 'cfp_p.ID IN ( ' . $this->sql_products_in_terms( $taxonomy, $ids ) . ' )';
+				}
+			}
+			if ( $terms ) {
+				$condition     = '( ' . implode( ' OR ', $terms ) . ' )';
+				$excl_products = $this->sql_id_list( array_filter( (array) Compatibility::get_setting( 'general', array( 'exclude', 'products' ), array() ), 'is_int' ) );
+				if ( '' !== $excl_products ) {
+					$condition .= " AND cfp_p.ID NOT IN ( {$excl_products} )";
+				}
+				$conditions[] = "( {$condition} )";
+			}
+		}
+
+		// Force: by price range (same reading of the settings as make_empty_price_by_product_price()).
+		if ( Compatibility::get_setting( 'general', array( 'force', 'by_price', 'enabled' ), false ) ) {
+			$min = Compatibility::get_setting( 'general', array( 'force', 'by_price', 'min' ), 0 );
+			$max = Compatibility::get_setting( 'general', array( 'force', 'by_price', 'max' ), 0 );
+			if ( ! ( '0' === $min && '0' === $max ) ) {
+				$condition = $wpdb->prepare( 'cfp_l.min_price >= %f', (float) $min );
+				if ( '0' !== $max ) {
+					$condition .= $wpdb->prepare( ' AND cfp_l.min_price <= %f', (float) $max );
+				}
+				$conditions[] = "( {$condition} )";
+			}
+		}
+
+		// Label on products with a price set: product types with the label on, and per-product overrides.
+		if ( Compatibility::get_setting( 'general', array( 'force', 'for_all_products_text' ), false ) ) {
+			$labels   = array();
+			$type_ids = array();
+			$types    = get_terms(
+				array(
+					'taxonomy'   => 'product_type',
+					'hide_empty' => false,
+				)
+			);
+			if ( is_array( $types ) ) {
+				foreach ( $types as $type ) {
+					if ( $this->is_label_enabled_for_type( $type->slug ) ) {
+						$type_ids[] = $type->term_id;
+					}
+				}
+			}
+			$type_ids = $this->sql_id_list( $type_ids );
+			if ( '' !== $type_ids ) {
+				$labels[] = 'cfp_p.ID IN ( ' . $this->sql_products_in_terms( 'product_type', $type_ids ) . ' )';
+			}
+			$per_product = $this->sql_id_list( $this->get_per_product_enabled_ids() );
+			if ( '' !== $per_product ) {
+				$labels[] = "cfp_p.ID IN ( {$per_product} )";
+			}
+			if ( $labels ) {
+				$conditions[] = '( ' . implode( ' OR ', $labels ) . ' )';
+			}
+		}
+
+		$parts = array();
+		if ( $conditions ) {
+			// Zero prices are shown as 0 or as the label, so they are not hidden information.
+			$products = "SELECT cfp_p.ID FROM {$wpdb->posts} cfp_p
+				INNER JOIN {$wpdb->wc_product_meta_lookup} cfp_l ON cfp_l.product_id = cfp_p.ID
+				WHERE cfp_p.post_type = 'product' AND cfp_l.max_price > 0 AND ( " . implode( ' OR ', $conditions ) . ' )';
+			$parts[]  = $products;
+			$parts[]  = "SELECT cfp_v.ID FROM {$wpdb->posts} cfp_v WHERE cfp_v.post_type = 'product_variation' AND cfp_v.post_parent IN ( {$products} )";
+		}
+
+		if ( Compatibility::get_setting( 'general', array( 'force', 'for_zero_price_variation' ), false ) ) {
+			$parts[] = "SELECT cfp_m.post_id AS ID FROM {$wpdb->postmeta} cfp_m WHERE cfp_m.meta_key = 'variation_check' AND cfp_m.meta_value = 'yes'";
+		}
+
+		$this->hidden_price_products_sql = implode( ' UNION ', $parts );
+		return $this->hidden_price_products_sql;
+	}
+
+	/**
+	 * Keep hidden prices out of product queries that filter or sort on price.
+	 *
+	 * Price filter: hidden products have no visible price, so they do not match it.
+	 * Price sorting: hidden products go last, ordered by ID instead of price.
+	 *
+	 * @param array     $clauses  Query clauses.
+	 * @param \WP_Query $wp_query Query.
+	 * @return array
+	 */
+	public function exclude_hidden_prices_from_product_query( $clauses, $wp_query ) {
+		global $wpdb;
+
+		if ( ! $this->should_protect_price_queries() ) {
+			return $clauses;
+		}
+
+		$price_column = '/wc_product_meta_lookup\.`?(min|max)_price`?/';
+		$filters      = isset( $clauses['where'] ) && preg_match( $price_column, $clauses['where'] );
+		$sorts        = isset( $clauses['orderby'] ) && preg_match( $price_column, $clauses['orderby'] );
+		if ( ! $filters && ! $sorts ) {
+			return $clauses;
+		}
+
+		$hidden = $this->get_hidden_price_products_sql();
+		if ( '' === $hidden ) {
+			return $clauses;
+		}
+
+		if ( $filters ) {
+			$clauses['where'] .= " AND {$wpdb->posts}.ID NOT IN ( {$hidden} )";
+		}
+
+		if ( $sorts ) {
+			$is_hidden          = "{$wpdb->posts}.ID IN ( {$hidden} )";
+			$clauses['orderby'] = "( {$is_hidden} ) ASC, " . preg_replace(
+				$price_column,
+				"( CASE WHEN {$is_hidden} THEN NULL ELSE wc_product_meta_lookup." . '${1}' . '_price END )',
+				$clauses['orderby']
+			);
+		}
+
+		return $clauses;
+	}
+
+	/**
+	 * Leave hidden products out of the price range (min/max) shown by price filters.
+	 *
+	 * WooCommerce builds this query in three places (Store API collection data, the classic
+	 * price filter widget and the product filter blocks), all with the same shape.
+	 *
+	 * @param string $query SQL query.
+	 * @return string
+	 */
+	public function exclude_hidden_prices_from_price_range_query( $query ) {
+		global $wpdb;
+
+		if ( $this->building_hidden_price_sql || false === stripos( $query, 'min( min_price )' ) || ! $this->should_protect_price_queries() ) {
+			return $query;
+		}
+
+		$pattern = '/^\s*SELECT\s+min\(\s*min_price\s*\)\s+as\s+min_price\s*,\s*MAX\(\s*max_price\s*\)\s+as\s+max_price\s+FROM\s+`?' . preg_quote( $wpdb->wc_product_meta_lookup, '/' ) . '`?\s+WHERE\s+/i';
+		if ( ! preg_match( $pattern, $query ) ) {
+			return $query;
+		}
+
+		$this->building_hidden_price_sql = true;
+		$hidden                          = $this->get_hidden_price_products_sql();
+		$this->building_hidden_price_sql = false;
+
+		if ( '' === $hidden ) {
+			return $query;
+		}
+
+		return rtrim( $query, " \t\n\r;" ) . " AND product_id NOT IN ( {$hidden} )";
 	}
 
 	/**
