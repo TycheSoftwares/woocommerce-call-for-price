@@ -357,30 +357,44 @@ class Hooks {
 			return $price;
 		}
 
-		$taxonomies = array( 'product_cat', 'product_tag' );
-		foreach ( $taxonomies as $taxonomy ) {
+		$product_id = ( $this->is_wc_below_3_0_0 )
+			? $_product->id
+			: ( $_product->is_type( 'variation' ) ? $_product->get_parent_id() : $_product->get_id() );
+
+		return $this->is_hidden_by_taxonomy( $product_id ) ? '' : $price;
+	}
+
+	/**
+	 * Whether the "by category / tag" rule hides this product's price.
+	 *
+	 * The product's terms are checked in the order get_the_terms() returns them
+	 * (by name): the first term that is an excluded category shows the price, the
+	 * first forced term hides it. Shared by the price filter and the SQL used for
+	 * price filtering/sorting so both give the same answer.
+	 *
+	 * @param int $product_id Product ID (parent ID for variations).
+	 * @return bool
+	 */
+	public function is_hidden_by_taxonomy( $product_id ) {
+		$exclude_cats = Compatibility::get_setting( 'general', array( 'exclude', 'categories' ), array() );
+		foreach ( array( 'product_cat', 'product_tag' ) as $taxonomy ) {
 			$term_ids = Compatibility::get_setting( 'general', array( 'force', 'by_taxonomy', $taxonomy ), array() );
 			if ( empty( $term_ids ) ) {
 				continue;
 			}
-			$product_id = ( $this->is_wc_below_3_0_0 )
-				? $_product->id
-				: ( $_product->is_type( 'variation' ) ? $_product->get_parent_id() : $_product->get_id() );
 			$product_terms = get_the_terms( $product_id, $taxonomy );
-			$exclude_cats  = Compatibility::get_setting( 'general', array( 'exclude', 'categories' ), array() );
-
-			if ( ! empty( $product_terms ) ) {
+			if ( ! empty( $product_terms ) && ! is_wp_error( $product_terms ) ) {
 				foreach ( $product_terms as $product_term ) {
-					if ( in_array( $product_term->term_id, $exclude_cats ) ) {
-						return $price;
+					if ( in_array( $product_term->term_id, (array) $exclude_cats ) ) {
+						return false;
 					}
-					if ( in_array( $product_term->term_id, $term_ids ) ) {
-						return '';
+					if ( in_array( $product_term->term_id, (array) $term_ids ) ) {
+						return true;
 					}
 				}
 			}
 		}
-		return $price;
+		return false;
 	}
 
 	/**
@@ -696,6 +710,47 @@ class Hooks {
 	}
 
 	/**
+	 * Products matched by a forced category/tag that also sit in an excluded category
+	 * and whose price is shown (see is_hidden_by_taxonomy()).
+	 *
+	 * Whether such a product's price is shown depends on the order of its terms, which
+	 * SQL cannot reproduce reliably, so these few products are checked in PHP with the
+	 * same function the price filter uses.
+	 *
+	 * @param string $forced_condition SQL condition (alias cfp_p) for products in forced terms.
+	 * @return int[]
+	 */
+	private function get_taxonomy_overlap_shown_ids( $forced_condition ) {
+		global $wpdb;
+		$excl_cats = $this->sql_id_list( (array) Compatibility::get_setting( 'general', array( 'exclude', 'categories' ), array() ) );
+		if ( '' === $excl_cats ) {
+			return array();
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- built from integers and prepared subqueries.
+		$overlap = array_map(
+			'intval',
+			$wpdb->get_col(
+				"SELECT cfp_p.ID FROM {$wpdb->posts} cfp_p
+				WHERE cfp_p.post_type = 'product' AND {$forced_condition}
+				AND cfp_p.ID IN ( " . $this->sql_products_in_terms( 'product_cat', $excl_cats ) . ' )'
+			)
+		);
+		if ( empty( $overlap ) ) {
+			return array();
+		}
+
+		update_object_term_cache( $overlap, 'product' );
+		$shown = array();
+		foreach ( $overlap as $product_id ) {
+			if ( ! $this->is_hidden_by_taxonomy( $product_id ) ) {
+				$shown[] = $product_id;
+			}
+		}
+		return $shown;
+	}
+
+	/**
 	 * IDs of products with the per-product Call for Price setting switched on.
 	 *
 	 * @return int[]
@@ -759,8 +814,7 @@ class Hooks {
 			$conditions[] = "cfp_l.stock_status = 'outofstock'";
 		}
 
-		// Force: by category / tag. Excluded categories are not subtracted: when a product is in both
-		// an excluded and a forced category, the result depends on term order, so treat it as hidden.
+		// Force: by category / tag.
 		if ( Compatibility::get_setting( 'general', array( 'force', 'by_taxonomy', 'enabled' ), false ) ) {
 			$terms = array();
 			foreach ( array( 'product_cat', 'product_tag' ) as $taxonomy ) {
@@ -774,6 +828,10 @@ class Hooks {
 				$excl_products = $this->sql_id_list( array_filter( (array) Compatibility::get_setting( 'general', array( 'exclude', 'products' ), array() ), 'is_int' ) );
 				if ( '' !== $excl_products ) {
 					$condition .= " AND cfp_p.ID NOT IN ( {$excl_products} )";
+				}
+				$shown = $this->sql_id_list( $this->get_taxonomy_overlap_shown_ids( $condition ) );
+				if ( '' !== $shown ) {
+					$condition .= " AND cfp_p.ID NOT IN ( {$shown} )";
 				}
 				$conditions[] = "( {$condition} )";
 			}
