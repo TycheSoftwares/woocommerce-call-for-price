@@ -16,7 +16,7 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 	exit;
 }
 
-if ( file_exists( WP_PLUGIN_DIR . 'woocommerce-call-for-price-pro/woocommerce-call-for-price-pro.php' ) ) {
+if ( file_exists( WP_PLUGIN_DIR . '/woocommerce-call-for-price-pro/woocommerce-call-for-price-pro.php' ) ) {
 	return;
 }
 

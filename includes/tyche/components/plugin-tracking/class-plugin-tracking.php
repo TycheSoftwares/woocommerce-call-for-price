@@ -147,7 +147,7 @@ if ( ! class_exists( 'Tyche_Plugin_Tracking' ) ) {
 		 * Called when the dismiss icon is clicked on the notice.
 		 */
 		public function dismiss_notice() {
-			$nonce = $_POST['tracking_notice'];//phpcs:ignore
+			$nonce = isset( $_POST['tracking_notice'] ) ? sanitize_text_field( wp_unslash( $_POST['tracking_notice'] ) ) : ''; //phpcs:ignore
 			if ( is_user_logged_in() && current_user_can( 'manage_options' ) && wp_verify_nonce( $nonce, 'tracking_notice' ) ) {
 				update_option( $this->plugin_short_name . '_allow_tracking', 'dismissed' );
 				$this->send_tracking_data();
@@ -224,6 +224,11 @@ if ( ! class_exists( 'Tyche_Plugin_Tracking' ) ) {
 				return;
 			}
 
+			// Only administrators may opt the site in to (or out of) usage tracking.
+			if ( ! current_user_can( 'manage_options' ) ) {
+				return;
+			}
+
 			$tracker_option = isset( $_GET[ $this->plugin_short_name . '_tracker_optin' ] ) ? $this->plugin_short_name . '_tracker_optin' : ( isset( $_GET[ $this->plugin_short_name . '_tracker_optout' ] ) ? $this->plugin_short_name . '_tracker_optout' : '' ); // phpcs:ignore
 
 			if ( '' === $tracker_option || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET[ $this->plugin_short_name . '_tracker_nonce' ] ) ), $tracker_option ) ) {
@@ -239,6 +244,11 @@ if ( ! class_exists( 'Tyche_Plugin_Tracking' ) ) {
 		 * Displays the HTML template for displaying the prompt for enabling tracking.
 		 */
 		public function display_tracker_html_template() {
+
+			// Only administrators can act on the tracking notice.
+			if ( ! current_user_can( 'manage_options' ) ) {
+				return;
+			}
 
 			$current_screen = get_current_screen();
 
